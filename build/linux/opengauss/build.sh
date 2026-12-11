@@ -105,8 +105,14 @@ LOCAL_DIR=$(dirname "${LOCAL_PATH}")
 export PACKAGE=$LOCAL_DIR/../../../
 export OUT_PACKAGE=cbb
 
-# gcc version
-if [[ -d "${binarylib_dir}/buildtools/gcc10.3" ]]; then
+# gcc version: an explicit CBB_GCC_VERSION env wins (dispatch scripts pin the
+# toolchain), then gcc14.3 is preferred, falling back to the legacy whitelist
+# (10.3/8.3/7.3) for older binarylibs.
+if [ -n "${CBB_GCC_VERSION}" ]; then
+    gcc_version="${CBB_GCC_VERSION}"
+elif [[ -d "${binarylib_dir}/buildtools/gcc14.3" ]]; then
+    gcc_version="14.3"
+elif [[ -d "${binarylib_dir}/buildtools/gcc10.3" ]]; then
     gcc_version="10.3"
 elif [[ -d "${binarylib_dir}/buildtools/gcc8.3" ]];then
     gcc_version="8.3"
@@ -140,19 +146,29 @@ cp -r $P_LIB_PATH/Huawei_Secure_C/comm/include       $CBB_LIBRARYS/huawei_securi
 cp -r $LIB_PATH/openssl/comm/include                 $CBB_LIBRARYS/openssl/include
 cp -r $LIB_PATH/zlib1.2.11/comm/include              $CBB_LIBRARYS/zlib/include
 
+# gcc 13/14 compatibility for the flags hardcoded in CMakeLists.txt:
+# - gnu99 overrides the "-std=c99" CMakeLists.txt prepends (later -std wins): the
+#   aarch64 MES code uses the GNU "asm" keyword, which strict c99 rejects;
+# - __FILE_NAME__ is a builtin macro since gcc13 while CMakeLists.txt still overrides
+#   it via -D, so the builtin-macro-redefined warning must be silenced;
+# - enum-int-mismatch (gcc13+) and address come from existing code; downgrade them to
+#   warnings, all other warnings stay fatal under -Werror. Unknown -Wno-* options are
+#   silently ignored by older gcc, keeping legacy toolchains safe.
+CBB_CMAKE_C_FLAGS="-std=gnu99 -Wno-builtin-macro-redefined -Wno-error=enum-int-mismatch -Wno-error=address"
+
 cd $PACKAGE
 if [ "$build_tool"x == "cmake"x ];then
     if [ "$(uname -m)" = "aarch64" ]; then
         echo "ENABLE_ARM64_ESB=${enable_arm64_esb}"
-        cmake . -DCMAKE_BUILD_TYPE=${version_mode} -DUSE_GM_TLS=OFF -DENABLE_ARM64_ESB=${enable_arm64_esb}
+        cmake . -DCMAKE_BUILD_TYPE=${version_mode} -DUSE_GM_TLS=OFF -DENABLE_ARM64_ESB=${enable_arm64_esb} -DCMAKE_C_FLAGS="${CBB_CMAKE_C_FLAGS}"
     else
-        cmake . -DCMAKE_BUILD_TYPE=${version_mode} -DUSE_GM_TLS=OFF
+        cmake . -DCMAKE_BUILD_TYPE=${version_mode} -DUSE_GM_TLS=OFF -DCMAKE_C_FLAGS="${CBB_CMAKE_C_FLAGS}"
     fi
-    make -sj 8
+    make -k -sj 8
 else
     echo "WARNING: build_tool=make ignores -E/--enable_arm64_esb (cmake option only)"
     make clean
-    make BUILD_TYPE=${version_mode} -sj 8
+    make BUILD_TYPE=${version_mode} -k -sj 8
 fi
 
 mkdir -p $binarylib_dir/kernel/component/${OUT_PACKAGE}/include
