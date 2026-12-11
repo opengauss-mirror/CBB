@@ -50,5 +50,6 @@ void mes_shm_stop_map_touch_thread(void);
 
 /* Fallback watchdog: ensures degrade worker is scheduled even if no MES entry reaches the access check. */
 void mes_shm_start_fallback_watchdog(void);
+void mes_shm_stop_fallback_watchdog(void);
 
 #endif
