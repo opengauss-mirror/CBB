@@ -74,6 +74,24 @@ typedef enum {
 } ub_func_type_t;     /* callback type*/
 
 /*
+ * Heartbeat configuration; layout must match libubs-atomic
+ * include/ub_dist_comm_queue.h (passed across a dlopen boundary).
+ */
+typedef struct {
+    uint32_t heartbeat_interval_ms; /* local consumer heartbeat sequence update interval */
+    uint32_t check_interval_ms;     /* local producer heartbeat monitor polling interval */
+    uint32_t timeout_ms;            /* local minimum peer timeout if heartbeat sequence does not advance */
+} ub_comm_queue_heartbeat_config_t;
+
+/*
+ * Configure or query heartbeat intervals; NULL means query only.
+ * All three fields 0 returns -EINVAL, so use a large value to disable.
+ * @return 0 on success, negative error code on failure
+ */
+int ub_comm_queue_config_heartbeat(ub_shm_comm_t *handle, const ub_comm_queue_heartbeat_config_t *request,
+                                   ub_comm_queue_heartbeat_config_t *effective);
+
+/*
  * @brief Initialize ub share memory communication instance
  * @param handle [out]            : pointer to ub share memory communication instance handle
  * @param init_region [in]        : global initialization region

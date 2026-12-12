@@ -29,6 +29,12 @@
 #include "mec_adapter.h"
 #include "cm_hash.h"
 #include "cm_system.h"
+#include "cm_atomic.h"
+#ifndef WIN32
+#include <sched.h>
+#include <stdlib.h>
+#include <unistd.h>
+#endif
 
 typedef struct st_mes_compress_ctx_t {
     compress_t *compress_ctx[COMPRESS_CEIL];
@@ -978,6 +984,48 @@ void mes_task_proc_inner(thread_t *thread)
     LOG_RUN_INF("[mes] work thread closed, tid:%lu, close:%u", thread->id, thread->closed);
 }
 
+/* Experimental switch: MES_TASK_BIND_CPU=1 binds task threads to distinct CPUs
+ * (from CPU 2) to spread signal delivery during fault-injection experiments. */
+#ifndef WIN32
+#define MES_TASK_BIND_CPU_BASE 2
+#define MES_TASK_BIND_CPU_STEP 1
+#define MES_TASK_BIND_CPU_ENV "MES_TASK_BIND_CPU"
+
+static atomic_t g_mes_task_bind_cpu_seq = 0;
+
+static void mes_bind_task_cpu(const char *thread_name)
+{
+    const char *env = getenv(MES_TASK_BIND_CPU_ENV);
+    long nproc;
+    uint32 cpu_cnt;
+    uint32 seq;
+    uint32 cpu;
+
+    if (env == NULL || env[0] != '1' || env[1] != '\0') {
+        return;
+    }
+
+    nproc = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nproc <= MES_TASK_BIND_CPU_BASE) {
+        return;
+    }
+
+    cpu_cnt = (uint32)((nproc - 1 - MES_TASK_BIND_CPU_BASE) / MES_TASK_BIND_CPU_STEP) + 1;
+    seq = (uint32)(cm_atomic_inc(&g_mes_task_bind_cpu_seq) - 1);
+    cpu = MES_TASK_BIND_CPU_BASE + (seq % cpu_cnt) * MES_TASK_BIND_CPU_STEP;
+
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET((int)cpu, &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+        LOG_RUN_INF("[mes] task bind cpu failed, name:%s, cpu:%u, errno:%d",
+            thread_name, cpu, cm_get_os_error());
+        return;
+    }
+    LOG_RUN_INF("[mes] task bind cpu, name:%s, cpu:%u", thread_name, cpu);
+}
+#endif
+
 void mes_task_proc(thread_t *thread)
 {
     char thread_name[CM_MAX_THREAD_NAME_LEN];
@@ -992,6 +1040,9 @@ void mes_task_proc(thread_t *thread)
     }
     cm_set_thread_name(thread_name);
     cm_block_sighup_signal();
+#ifndef WIN32
+    mes_bind_task_cpu(thread_name);
+#endif
 
     mes_thread_init_t cb_thread_init = mes_get_worker_init_cb();
     if (!is_send && cb_thread_init != NULL) {

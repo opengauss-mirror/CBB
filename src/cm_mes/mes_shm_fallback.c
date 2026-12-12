@@ -96,63 +96,17 @@ static void mes_shm_fence_channels_on_degrade(void)
     }
 }
 
+/* Do not notify peers over the UB link during fallback: it is already faulty.
+ * Peers detect the fault themselves via the same hit plus their watchdog. */
 static void mes_shm_send_fallback_notify(inst_type dst_inst)
 {
-    mes_context_t *ctx = &MES_GLOBAL_INST_MSG.mes_ctx;
-    shm_rpc_lsnr_t *shm_lsnr = &ctx->lsnr.shm;
-    mes_priority_t pri;
-    uint32_t ub_q;
-    uint32_t total_size = (uint32_t)sizeof(mes_message_head_t);
-    char wire_buf[MES_MESSAGE_BUFFER_SIZE(&MES_GLOBAL_INST_MSG.profile)];
-    mes_message_head_t *mes_head = (mes_message_head_t *)wire_buf;
-    message_t msg;
-
-    if (dst_inst >= MES_MAX_INSTANCES || ctx->channels[dst_inst] == NULL ||
-        shm_lsnr->ub_handle[0] == NULL) {
-        return;
-    }
-
-    pri = (mes_priority_t)(((uint32_t)cm_get_time_usec() ^ (uint32_t)dst_inst) % MES_PRIORITY_CEIL);
-    ub_q = mes_shm_send_pick_ub_q(pri);
-    if (shm_lsnr->ub_handle[ub_q] == NULL) {
-        return;
-    }
-
-    if (memset_s(wire_buf, sizeof(wire_buf), 0, total_size) != EOK) {
-        return;
-    }
-    mes_head->src_inst = MES_MY_ID;
-    mes_head->dst_inst = dst_inst;
-    mes_head->size = total_size;
-
-    msg.header.src_thread_id = 0;
-    msg.header.body_length = total_size;
-    msg.header.dest_node_id = mes_get_index_from_inst_id(dst_inst);
-    msg.header.src_node_id = mes_get_index_from_inst_id(MES_GLOBAL_INST_MSG.profile.inst_id);
-    msg.header.msg_type = (uint8_t)MES_SHM_UB_MSG_TYPE_FALLBACK;
-    msg.header.priority = (uint8_t)MES_SHM_UB_WIRE_MSG_PRIORITY;
-    msg.body = wire_buf;
-
-#if defined(__aarch64__) && defined(ENABLE_ARM64_ESB)
-    {
-        int ub_fault_rc = sigsetjmp(g_mes_shm_sigbus_jump_env, 1);
-        if (ub_fault_rc == 0) {
-            g_mes_shm_sigbus_jump_active = CM_TRUE;
-            (void)ub_comm_queue_send(&shm_lsnr->ub_handle[ub_q], &msg);
-            MES_SHM_ESB_BARRIER();
-            g_mes_shm_sigbus_jump_active = CM_FALSE;
-        } else {
-            g_mes_shm_sigbus_jump_active = CM_FALSE;
-            mes_shm_handle_ub_fault("mes_shm_send_fallback_notify");
-        }
-    }
-#else
-    (void)ub_comm_queue_send(&shm_lsnr->ub_handle[ub_q], &msg);
-#endif
+    (void)dst_inst;
 }
 
 static void mes_shm_notify_all_peers_fallback(void)
 {
+    LOG_RUN_INF("[mes_shm] peer notify skipped, no UB send during fallback");
+
     for (uint32 i = 0; i < MES_GLOBAL_INST_MSG.profile.inst_cnt; i++) {
         inst_type inst_id = MES_GLOBAL_INST_MSG.profile.inst_net_addr[i].inst_id;
         if (inst_id == MES_GLOBAL_INST_MSG.profile.inst_id ||
@@ -212,7 +166,12 @@ int mes_switch_shm_to_tcp(void)
     }
 
     LOG_RUN_WAR("[mes] UB fault detected, switching SHM to TCP");
-    mes_shm_cleanup();
+    /* Skip UB cleanup, which touches bad memory and may wait on fault-held locks. */
+    if (!mes_shm_ub_access_disabled()) {
+        mes_shm_cleanup();
+    } else {
+        LOG_RUN_INF("[mes_shm] skip UB cleanup, UB access disabled, shm left mapped");
+    }
     mes_shm_reinit_tcp_channels(ctx);
 
     ret = mes_shm_start_tcp_stack();
@@ -224,7 +183,12 @@ int mes_switch_shm_to_tcp(void)
     mes_shm_fence_channels_on_degrade();
     MES_GLOBAL_INST_MSG.profile.pipe_type = MES_TYPE_TCP;
     __atomic_store_n(&ctx->shm_degraded_to_tcp, CM_TRUE, __ATOMIC_RELEASE);
-    mes_shm_sigbus_unregister_handler();
+    /* Keep the handler armed for leftover UB library threads. */
+    if (!mes_shm_ub_access_disabled()) {
+        mes_shm_sigbus_unregister_handler();
+    } else {
+        LOG_RUN_INF("[mes_shm] keep SIGBUS handler armed for leftover UB threads");
+    }
 
     LOG_RUN_INF("[mes] switched from SHM to TCP successfully");
     return CM_SUCCESS;
@@ -234,35 +198,64 @@ void mes_shm_tcp_bringup_peers(void)
 {
     unsigned char inst_list[MES_MAX_INSTANCES];
     unsigned char inst_cnt = 0;
+    /* A faulting thread may hold conn->lock; skip blocking connect/wait and use
+     * non-blocking try_connect rounds instead. */
+    bool32 skip_blocking_connect = mes_shm_ub_access_disabled();
 
-    for (uint32 i = 0; i < MES_GLOBAL_INST_MSG.profile.inst_cnt; i++) {
-        inst_type inst_id = MES_GLOBAL_INST_MSG.profile.inst_net_addr[i].inst_id;
-        if (inst_id == MES_GLOBAL_INST_MSG.profile.inst_id ||
-            !MES_GLOBAL_INST_MSG.profile.inst_net_addr[i].need_connect) {
-            continue;
-        }
-        if (mes_connect(inst_id) != CM_SUCCESS) {
-            LOG_RUN_WAR("[mes_shm] mes_connect inst %u failed during TCP bringup", inst_id);
-        }
-        if (inst_cnt < MES_MAX_INSTANCES) {
-            inst_list[inst_cnt++] = (unsigned char)inst_id;
-        }
-    }
-
-    if (inst_cnt > 0) {
-        (void)mes_wait_connect_batch(inst_list, inst_cnt);
-    }
-
-    for (uint32 i = 0; i < MES_GLOBAL_INST_MSG.profile.inst_cnt; i++) {
-        inst_type inst_id = MES_GLOBAL_INST_MSG.profile.inst_net_addr[i].inst_id;
-        if (inst_id == MES_GLOBAL_INST_MSG.profile.inst_id || MES_GLOBAL_INST_MSG.mes_ctx.channels[inst_id] == NULL) {
-            continue;
-        }
-        for (uint32 ch = 0; ch < MES_GLOBAL_INST_MSG.profile.channel_cnt; ch++) {
-            mes_channel_t *channel = &MES_GLOBAL_INST_MSG.mes_ctx.channels[inst_id][ch];
-            for (uint32 prio = 0; prio < MES_GLOBAL_INST_MSG.profile.priority_cnt; prio++) {
-                mes_tcp_try_connect((uintptr_t)&channel->pipe[prio]);
+    if (!skip_blocking_connect) {
+        for (uint32 i = 0; i < MES_GLOBAL_INST_MSG.profile.inst_cnt; i++) {
+            inst_type inst_id = MES_GLOBAL_INST_MSG.profile.inst_net_addr[i].inst_id;
+            if (inst_id == MES_GLOBAL_INST_MSG.profile.inst_id ||
+                !MES_GLOBAL_INST_MSG.profile.inst_net_addr[i].need_connect) {
+                continue;
             }
+            if (mes_connect(inst_id) != CM_SUCCESS) {
+                LOG_RUN_WAR("[mes_shm] mes_connect inst %u failed during TCP bringup", inst_id);
+            }
+            if (inst_cnt < MES_MAX_INSTANCES) {
+                inst_list[inst_cnt++] = (unsigned char)inst_id;
+            }
+        }
+
+        if (inst_cnt > 0) {
+            (void)mes_wait_connect_batch(inst_list, inst_cnt);
+        }
+    } else {
+        LOG_RUN_INF("[mes_shm] skip blocking connect/wait, conn lock may be held by faulting thread");
+    }
+
+    uint32 max_rounds = skip_blocking_connect ? 3 : 1;
+    for (uint32 round = 0; round < max_rounds; round++) {
+        bool32 all_ready = CM_TRUE;
+        for (uint32 i = 0; i < MES_GLOBAL_INST_MSG.profile.inst_cnt; i++) {
+            inst_type inst_id = MES_GLOBAL_INST_MSG.profile.inst_net_addr[i].inst_id;
+            if (inst_id == MES_GLOBAL_INST_MSG.profile.inst_id ||
+                MES_GLOBAL_INST_MSG.mes_ctx.channels[inst_id] == NULL) {
+                continue;
+            }
+            for (uint32 ch = 0; ch < MES_GLOBAL_INST_MSG.profile.channel_cnt; ch++) {
+                mes_channel_t *channel = &MES_GLOBAL_INST_MSG.mes_ctx.channels[inst_id][ch];
+                for (uint32 prio = 0; prio < MES_GLOBAL_INST_MSG.profile.priority_cnt; prio++) {
+                    mes_pipe_t *pipe = &channel->pipe[prio];
+                    if (skip_blocking_connect && pipe->send_pipe_active) {
+                        continue; /* retry rounds only top up unconnected pipes (avoid fd leak) */
+                    }
+                    mes_tcp_try_connect((uintptr_t)pipe);
+                }
+            }
+            if (skip_blocking_connect && !mes_connection_ready(inst_id)) {
+                all_ready = CM_FALSE;
+            }
+        }
+        if (!skip_blocking_connect) {
+            break;
+        }
+        if (all_ready) {
+            LOG_RUN_INF("[mes_shm] all peer pipes ready after round %u", round + 1);
+            break;
+        }
+        if (round + 1 < max_rounds) {
+            cm_sleep(1000);
         }
     }
 }
@@ -319,6 +312,8 @@ static void mes_shm_fallback_worker_entry(thread_t *thread)
     }
 
     LOG_RUN_INF("[mes_shm] fallback worker finished");
+    /* Release the scheduling flag so the watchdog can retry after a failed switch. */
+    __atomic_store_n(&g_shm_fallback_thread_started, CM_FALSE, __ATOMIC_RELEASE);
 }
 
 static status_t mes_shm_schedule_fallback_worker(mes_shm_fallback_trigger_t trigger, inst_type peer_src)
@@ -428,6 +423,66 @@ void mes_shm_handle_ub_fault(const char *site)
     }
 }
 
+/* Fallback watchdog: polls the switch and schedules the worker within 500 ms
+ * when no request reaches an entry check. Never touches UB memory. */
+#define MES_SHM_FALLBACK_WATCHDOG_INTERVAL_MS 500U
+
+static thread_t g_mes_shm_fallback_watchdog_thread;
+static bool8 g_mes_shm_fallback_watchdog_started = CM_FALSE;
+
+static void mes_shm_fallback_watchdog_entry(thread_t *thread)
+{
+    cm_set_thread_name("mes_shm_fbwd");
+    LOG_RUN_INF("[mes_shm] fallback watchdog started");
+
+    while (!thread->closed) {
+        cm_sleep(MES_SHM_FALLBACK_WATCHDOG_INTERVAL_MS);
+        if (thread->closed) {
+            break; /* mes_uninit() stops the watchdog */
+        }
+        if (MES_GLOBAL_INST_MSG.mes_ctx.phase != SHUTDOWN_PHASE_NOT_BEGIN) {
+            break; /* shutting down, do not touch the instance any more */
+        }
+        if (MES_GLOBAL_INST_MSG.profile.pipe_type == MES_TYPE_TCP) {
+            break; /* already on TCP, mission complete */
+        }
+        if (!mes_shm_ub_access_disabled()) {
+            continue; /* no redirect yet */
+        }
+        if (g_shm_fallback_thread_started) {
+            continue; /* worker already running, wait for the TCP switch */
+        }
+        LOG_RUN_ERR("[mes_shm] fallback watchdog: UB access disabled but no fallback worker "
+                    "scheduled, scheduling now");
+        mes_shm_handle_ub_fault("mes_shm_fallback_watchdog");
+    }
+
+    LOG_RUN_INF("[mes_shm] fallback watchdog exit");
+}
+
+void mes_shm_start_fallback_watchdog(void)
+{
+    if (g_mes_shm_fallback_watchdog_started) {
+        return;
+    }
+    if (cm_create_thread(mes_shm_fallback_watchdog_entry, 0, NULL,
+                         &g_mes_shm_fallback_watchdog_thread) != CM_SUCCESS) {
+        LOG_RUN_ERR("[mes_shm] create fallback watchdog thread failed");
+        return;
+    }
+    g_mes_shm_fallback_watchdog_started = CM_TRUE;
+}
+
+void mes_shm_stop_fallback_watchdog(void)
+{
+    if (!g_mes_shm_fallback_watchdog_started) {
+        return;
+    }
+    cm_close_thread(&g_mes_shm_fallback_watchdog_thread);
+    g_mes_shm_fallback_watchdog_started = CM_FALSE;
+    LOG_RUN_INF("[mes_shm] fallback watchdog stopped");
+}
+
 void mes_ub_fallback_recv_callback(const message_t *msg, void *ctx)
 {
     (void)ctx;
@@ -497,6 +552,11 @@ static void mes_shm_map_touch_delay_first(thread_t *thread)
 /* One R/W of map_ptr[0]; CM_FALSE if UB fault handled (caller should stop). */
 static bool8 mes_shm_map_touch_access_once(volatile uint8_t *map_bytes, void *map_ptr)
 {
+    /* UB access was globally disabled by the redirected SIGBUS: stop probing. */
+    if (!mes_shm_ub_access_check("mes_shm_map_touch")) {
+        return CM_FALSE;
+    }
+
 #if defined(__aarch64__) && defined(ENABLE_ARM64_ESB)
     int ub_fault_rc = sigsetjmp(g_mes_shm_sigbus_jump_env, 1);
     if (ub_fault_rc == 0) {
