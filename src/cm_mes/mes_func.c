@@ -29,6 +29,8 @@
 #include "cm_date_to_text.h"
 #include "mes_shm.h"
 #include "mes_shm_dl.h"
+#include "mes_shm_fallback_internal.h"
+#include "mes_shm_sigbus.h"
 #include "mes_rpc_dl.h"
 #include "cm_defs.h"
 #include "mes_metadata.h"
@@ -532,6 +534,12 @@ static int mes_set_profile(mes_profile_t *profile)
     }
 
     MES_GLOBAL_INST_MSG.profile.pipe_type = profile->pipe_type;
+    /* Force TCP on re-init once UB access is disabled, so DMS reform cannot
+     * roll MES back to SHM. */
+    if (profile->pipe_type == MES_TYPE_SHM && mes_shm_ub_access_disabled()) {
+        MES_GLOBAL_INST_MSG.profile.pipe_type = MES_TYPE_TCP;
+        LOG_RUN_WAR("[mes_shm] re-init forced to TCP (UB access disabled in this process)");
+    }
     MES_GLOBAL_INST_MSG.profile.conn_created_during_init = profile->conn_created_during_init;
     MES_GLOBAL_INST_MSG.profile.frag_size = profile->frag_size;
     MES_GLOBAL_INST_MSG.profile.max_wait_time =
@@ -1498,6 +1506,8 @@ void mes_uninit(void)
 {
     LOG_RUN_INF("[mes] mes_uninit start");
     MES_GLOBAL_INST_MSG.mes_ctx.phase = SHUTDOWN_PHASE_INPROGRESS;
+    /* Stop the SHM fallback watchdog before channels/instance are torn down. */
+    mes_shm_stop_fallback_watchdog();
     mes_stop_heartbeat_thread();
     mes_close_listen_thread();
     mes_stop_receivers();

@@ -29,47 +29,95 @@
 #include <unistd.h>
 
 #include "cm_log.h"
+#include "mes_shm_fallback_internal.h"
 
 #define MES_SHM_SIGBUS_JMP_POINT 1
+
+/* si_errno marker written by the kernel module when SIGKILL is redirected to SIGBUS. */
+#define MES_SHM_UB_ESB_SIGBUS_REDIRECT_MARKER 0x55425201
 
 __thread sigjmp_buf g_mes_shm_sigbus_jump_env;
 __thread bool8 g_mes_shm_sigbus_jump_active = CM_FALSE;
 
-static struct sigaction g_mes_shm_old_sigbus_act;
-static volatile sig_atomic_t g_mes_shm_old_sigbus_act_valid = 0;
+/* Process-wide UB access switch, cleared by the handler on a UB-class SIGBUS. */
+atomic_t g_mes_shm_ub_access_enabled = 1;
 
+/* SIGSEGV is not intercepted (SI_KERNEL+errno==0 matches too broadly and would
+ * swallow real bugs); the second kill channel is redirected to marked SIGBUS. */
+static struct sigaction g_mes_shm_old_act;
+static volatile sig_atomic_t g_mes_shm_old_act_valid = 0;
+
+/* Log only the first rejected access to avoid flooding under concurrency. */
+static volatile bool8 g_mes_shm_ub_access_reject_logged = CM_FALSE;
+
+/* UB access gate: schedule fallback and return CM_FALSE once disabled. */
+bool8 mes_shm_ub_access_check(const char *caller)
+{
+    const char *site = (caller != NULL) ? caller : "unknown";
+
+    if (cm_atomic_get(&g_mes_shm_ub_access_enabled) == 0) {
+        if (g_mes_shm_ub_access_reject_logged == CM_FALSE) {
+            g_mes_shm_ub_access_reject_logged = CM_TRUE;
+            LOG_RUN_ERR("[mes_shm] UB access disabled by SIGBUS, rejecting accesses (first at %s)",
+                site);
+        }
+        mes_shm_handle_ub_fault(site);
+        return CM_FALSE;
+    }
+    return CM_TRUE;
+}
+
+/* Async-signal-safe fatal path: write() + _exit() only. */
+static void mes_shm_sigbus_fatal(int sig)
+{
+    static const char msg[] = "[mes_shm] unrecoverable SIGBUS, exiting\n";
+
+    (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    _exit(128 + sig);
+}
+
+/* Chain to the saved disposition; SIG_DFL/SIG_IGN or invalid falls through to
+ * fatal (SIG_IGN cannot return: a synchronous SIGBUS would re-execute). */
+static void mes_shm_sigbus_chain_old(int sig, siginfo_t *si, void *uc)
+{
+    const struct sigaction *old;
+
+    if (g_mes_shm_old_act_valid) {
+        old = &g_mes_shm_old_act;
+        if (old->sa_flags & SA_SIGINFO) {
+            if (old->sa_sigaction != NULL) {
+                old->sa_sigaction(sig, si, uc);
+                return;
+            }
+        } else if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) {
+            old->sa_handler(sig);
+            return;
+        }
+    }
+    mes_shm_sigbus_fatal(sig);
+}
+
+/*
+ * UB class (SI_KERNEL errno 0/MARKER or BUS_OBJERR): clear the switch, then
+ * siglongjmp inside a window or chain to the saved disposition outside it.
+ * BUS_OBJERR (SEA at enqueue_remote) must stay in this class: bucketing by
+ * si_code first sends in-window SEA faults into the non-UB dead path.
+ * Other SIGBUS codes: chain to the saved disposition, never swallow real bugs.
+ */
 static void mes_shm_sigbus_handler(int sig, siginfo_t *si, void *uc)
 {
-    (void)sig;
-    (void)uc;
-
-    if (si != NULL) {
-        LOG_DEBUG_WAR("[mes_shm] SIGBUS si_addr=%p", si->si_addr);
-    }
-
-    if (g_mes_shm_sigbus_jump_active) {
-        siglongjmp(g_mes_shm_sigbus_jump_env, MES_SHM_SIGBUS_JMP_POINT);
-    }
-
-    /*
-     * Outside MES SHM protected region: restore previous handler (e.g. BBOX /
-     * coredump) and re-raise so it can dump core; fall back to SIG_DFL if none.
-     */
-    if (g_mes_shm_old_sigbus_act_valid) {
-        (void)sigaction(SIGBUS, &g_mes_shm_old_sigbus_act, NULL);
-    } else {
-        struct sigaction dfl;
-        errno_t ret = memset_s(&dfl, sizeof(dfl), 0, sizeof(dfl));
-        if (ret != EOK) {
-            LOG_RUN_ERR("[mes_shm] memset_s sigaction failed in SIGBUS handler");
-            _exit(1);
+    if (sig == SIGBUS && si != NULL &&
+        ((si->si_code == SI_KERNEL &&
+          (si->si_errno == 0 || si->si_errno == (int)MES_SHM_UB_ESB_SIGBUS_REDIRECT_MARKER)) ||
+         si->si_code == BUS_OBJERR)) {
+        cm_atomic_set(&g_mes_shm_ub_access_enabled, 0);
+        if (g_mes_shm_sigbus_jump_active == CM_TRUE) {
+            siglongjmp(g_mes_shm_sigbus_jump_env, MES_SHM_SIGBUS_JMP_POINT);
         }
-        dfl.sa_handler = SIG_DFL;
-        (void)sigemptyset(&dfl.sa_mask);
-        dfl.sa_flags = 0;
-        (void)sigaction(SIGBUS, &dfl, NULL);
     }
-    (void)raise(SIGBUS);
+
+    /* Out-of-window UB class and any other SIGBUS: chain to the old disposition */
+    mes_shm_sigbus_chain_old(sig, si, uc);
 }
 
 int mes_shm_sigbus_register_handler(void)
@@ -87,14 +135,14 @@ int mes_shm_sigbus_register_handler(void)
     (void)sigemptyset(&sa.sa_mask);
 
     if (sigaction(SIGBUS, NULL, &old_sa) != 0) {
-        LOG_RUN_ERR("[mes_shm] get old SIGBUS handler failed, errno=%d", errno);
+        LOG_RUN_ERR("[mes_shm] get old handler for SIGBUS failed, errno=%d", errno);
         return CM_ERROR;
     }
 
     /* Avoid saving ourselves as previous on re-registration. */
     if (!((old_sa.sa_flags & SA_SIGINFO) && old_sa.sa_sigaction == mes_shm_sigbus_handler)) {
-        g_mes_shm_old_sigbus_act = old_sa;
-        g_mes_shm_old_sigbus_act_valid = 1;
+        g_mes_shm_old_act = old_sa;
+        g_mes_shm_old_act_valid = 1;
     }
 
     if (sigaction(SIGBUS, &sa, NULL) != 0) {
@@ -103,14 +151,16 @@ int mes_shm_sigbus_register_handler(void)
     }
 
     LOG_RUN_INF("[mes_shm] register handler for SIGBUS success");
+    /* Arm the fallback watchdog once the handler is installed */
+    mes_shm_start_fallback_watchdog();
     return CM_SUCCESS;
 }
 
 void mes_shm_sigbus_unregister_handler(void)
 {
-    if (g_mes_shm_old_sigbus_act_valid) {
-        (void)sigaction(SIGBUS, &g_mes_shm_old_sigbus_act, NULL);
-        g_mes_shm_old_sigbus_act_valid = 0;
+    if (g_mes_shm_old_act_valid) {
+        (void)sigaction(SIGBUS, &g_mes_shm_old_act, NULL);
+        g_mes_shm_old_act_valid = 0;
     }
 }
 

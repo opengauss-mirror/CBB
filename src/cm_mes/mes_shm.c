@@ -537,6 +537,11 @@ void mes_shm_try_connect(uintptr_t pipePtr)
             (unsigned int)mes_pri);
         return;
     }
+    if (!mes_shm_ub_access_check("mes_shm_try_connect")) {
+        pipe->send_pipe_active = CM_FALSE;
+        pipe->recv_pipe_active = CM_FALSE;
+        return;
+    }
     if (!ub_comm_queue_check_ready(&shm_lsnr->ub_handle[(uint32_t)mes_pri], (uint8_t)peer_id)) {
         pipe->send_pipe_active = CM_FALSE;
         pipe->recv_pipe_active = CM_FALSE;
@@ -676,6 +681,11 @@ int mes_shm_send_data(const void *msg_data)
     message_t msg;
     uint64 stat_time;
 
+    /* UB access disabled: reject and degrade. */
+    if (!mes_shm_ub_access_check("mes_shm_send_data")) {
+        return ERR_MES_SENDPIPE_NO_READY;
+    }
+
     CM_RETURN_IFERR(mes_check_send_head_info(head));
     ret = mes_shm_send_resolve_ub_q(head, &ub_q);
     if (ret != CM_SUCCESS) {
@@ -720,6 +730,11 @@ int mes_shm_send_bufflist(mes_bufflist_t *buff_list)
 
     if (mes_shm_fallback_in_progress()) {
         LOG_DEBUG_ERR("[mes_shm] send_bufflist: reject during SHM fallback, dst_inst=%u", head->dst_inst);
+        return ERR_MES_SENDPIPE_NO_READY;
+    }
+
+    /* UB access disabled: reject early. */
+    if (!mes_shm_ub_access_check("mes_shm_send_bufflist")) {
         return ERR_MES_SENDPIPE_NO_READY;
     }
 

@@ -23,6 +23,7 @@
 
 #include <setjmp.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "mes_shm.h"
@@ -44,6 +45,11 @@ static uint64_t mes_shm_align64_up_u64(uint64_t v)
 /* Copy UB message body into MES buffer; CM_ERROR on copy fail or handled UB fault. */
 static int mes_ub_callback_copy_body(char *data, const message_t *msg)
 {
+    /* UB access disabled: reject and degrade. */
+    if (!mes_shm_ub_access_check("mes_ub_callback_copy_body")) {
+        return CM_ERROR;
+    }
+
 #if defined(__aarch64__) && defined(ENABLE_ARM64_ESB)
     int ub_fault_rc = sigsetjmp(g_mes_shm_sigbus_jump_env, 1);
     if (ub_fault_rc == 0) {
@@ -206,6 +212,49 @@ void mes_shm_deinit_all_ub_handles(shm_rpc_lsnr_t *shm_lsnr)
     }
 }
 
+/*
+ * Stretch heartbeat intervals to emulate "no heartbeat": the producer scan
+ * (force_refresh_whole_struct) periodically touches peer billboards and is the
+ * main active fault source. All three fields take the same value so the peer
+ * timeout grows with them. Side effect: deinit's join waits up to one interval;
+ * the fallback path skips deinit. Unset keeps library defaults (100/100/1000).
+ */
+static void mes_shm_config_heartbeat_stretch(ub_shm_comm_t *handle, uint32_t ub_queue_idx)
+{
+    const char *env = getenv("MES_SHM_HB_STRETCH_MS");
+    if (env == NULL || env[0] == '\0') {
+        return;
+    }
+
+    unsigned long val = strtoul(env, NULL, 10);
+    if (val == 0) {
+        LOG_RUN_WAR("[mes_shm] MES_SHM_HB_STRETCH_MS invalid: %s, keep library heartbeat default", env);
+        return;
+    }
+    uint32_t stretch_ms = (val > 0xFFFFFFFFUL) ? 0xFFFFFFFFUL : (uint32_t)val;
+
+    ub_comm_queue_heartbeat_config_t req;
+    req.heartbeat_interval_ms = stretch_ms;
+    req.check_interval_ms = stretch_ms;
+    req.timeout_ms = stretch_ms;
+    ub_comm_queue_heartbeat_config_t eff;
+    int rc = memset_s(&eff, sizeof(eff), 0, sizeof(eff));
+    if (rc != EOK) {
+        LOG_RUN_ERR("[mes_shm] memset_s eff failed, rc=%d.", rc);
+        return;
+    }
+
+    int err = ub_comm_queue_config_heartbeat(handle, &req, &eff);
+    if (err != 0) {
+        LOG_RUN_WAR("[mes_shm] heartbeat stretch failed ub_queue_idx=%u value=%u err=%d, keep library default",
+            (unsigned int)ub_queue_idx, (unsigned int)stretch_ms, err);
+        return;
+    }
+    LOG_RUN_INF("[mes_shm] heartbeat stretched ub_queue_idx=%u interval=%u check=%u timeout=%u",
+        (unsigned int)ub_queue_idx, (unsigned int)eff.heartbeat_interval_ms, (unsigned int)eff.check_interval_ms,
+        (unsigned int)eff.timeout_ms);
+}
+
 static int mes_shm_init_one_ub_queue(shm_rpc_lsnr_t *shm_lsnr, uint32_t ub_queue_idx, uint32_t coordinator_index,
     ub_shm_area_t *init_region)
 {
@@ -245,6 +294,9 @@ static int mes_shm_init_one_ub_queue(shm_rpc_lsnr_t *shm_lsnr, uint32_t ub_queue
             (unsigned int)ub_queue_idx, ret);
         return CM_ERROR;
     }
+
+    /* Stretch right after init so later monitor rounds do not scan at 100 ms. */
+    mes_shm_config_heartbeat_stretch(&shm_lsnr->ub_handle[ub_queue_idx], ub_queue_idx);
     return mes_shm_register_dist_comm_callbacks(&shm_lsnr->ub_handle[ub_queue_idx], ub_queue_idx);
 }
 

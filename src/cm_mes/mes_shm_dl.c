@@ -48,6 +48,9 @@ typedef struct UbDistCommFunc {
     int (*ub_comm_queue_send)(ub_shm_comm_t *handle, const message_t *msg);
     int (*ub_comm_queue_recv)(ub_shm_comm_t *handle, void *buffer, uint32_t length);
     bool (*ub_comm_queue_check_ready)(ub_shm_comm_t *handle, const uint8_t node_id);
+    /* Heartbeat stretch config; optional symbol, older .so files may lack it. */
+    int (*ub_comm_queue_config_heartbeat)(ub_shm_comm_t *handle, const ub_comm_queue_heartbeat_config_t *request,
+                                         ub_comm_queue_heartbeat_config_t *effective);
     int (*ub_comm_queue_register_process_func)(ub_shm_comm_t *handle, uint8_t msg_type, ub_func_type_t func_type,
                                               ub_callback_t func, void *ctx);
     void (*ub_atomic_register_log_func)(ub_atomic_log_func func);
@@ -265,6 +268,14 @@ static int UbDistCommDlsym(void)
     if (cm_load_symbol(g_ubDistCommDl, "ub_atomic_set_log_level",
                        (void **)&g_ubDistCommFunc.ub_atomic_set_log_level) != CM_SUCCESS) {
         return CM_ERROR;
+    }
+
+    /* Heartbeat stretch is optional: a missing symbol only warns and keeps the
+     * library defaults (100/100/1000 ms). */
+    if (cm_load_symbol(g_ubDistCommDl, "ub_comm_queue_config_heartbeat",
+                       (void **)&g_ubDistCommFunc.ub_comm_queue_config_heartbeat) != CM_SUCCESS) {
+        LOG_RUN_WAR("dlsym optional ub_comm_queue_config_heartbeat failed, heartbeat stretch disabled");
+        g_ubDistCommFunc.ub_comm_queue_config_heartbeat = NULL;
     }
 
     return CM_SUCCESS;
@@ -554,6 +565,17 @@ bool ub_comm_queue_check_ready(ub_shm_comm_t *handle, const uint8_t node_id)
 
     LOG_RUN_ERR("ub_comm_queue_check_ready function not loaded.");
     return false;
+}
+
+int ub_comm_queue_config_heartbeat(ub_shm_comm_t *handle, const ub_comm_queue_heartbeat_config_t *request,
+                                  ub_comm_queue_heartbeat_config_t *effective)
+{
+    if (g_ubDistCommFunc.ub_comm_queue_config_heartbeat != NULL) {
+        return g_ubDistCommFunc.ub_comm_queue_config_heartbeat(handle, request, effective);
+    }
+
+    LOG_RUN_ERR("ub_comm_queue_config_heartbeat function not loaded.");
+    return CM_ERROR;
 }
 
 int ub_comm_queue_register_process_func(ub_shm_comm_t *handle, uint8_t msg_type, ub_func_type_t func_type,
