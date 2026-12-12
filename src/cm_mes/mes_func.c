@@ -32,6 +32,7 @@
 #include "cm_date_to_text.h"
 #include "mes_shm.h"
 #include "mes_shm_dl.h"
+#include "mes_shm_fallback_internal.h"
 #include "mes_shm_sigbus.h"
 #include "mes_rpc_dl.h"
 #include "cm_defs.h"
@@ -1508,6 +1509,8 @@ void mes_uninit(void)
 {
     LOG_RUN_INF("[mes] mes_uninit start");
     MES_GLOBAL_INST_MSG.mes_ctx.phase = SHUTDOWN_PHASE_INPROGRESS;
+    /* Stop the SHM fallback watchdog before channels/instance are torn down. */
+    mes_shm_stop_fallback_watchdog();
     mes_stop_heartbeat_thread();
     mes_close_listen_thread();
     mes_stop_receivers();

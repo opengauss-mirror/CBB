@@ -310,6 +310,8 @@ static void mes_shm_fallback_worker_entry(thread_t *thread)
     }
 
     LOG_RUN_INF("[mes_shm] fallback worker finished");
+    /* Release the scheduling flag so the watchdog can retry after a failed switch. */
+    __atomic_store_n(&g_shm_fallback_thread_started, CM_FALSE, __ATOMIC_RELEASE);
 }
 
 static status_t mes_shm_schedule_fallback_worker(mes_shm_fallback_trigger_t trigger, inst_type peer_src)
@@ -400,12 +402,17 @@ static bool8 g_mes_shm_fallback_watchdog_started = CM_FALSE;
 
 static void mes_shm_fallback_watchdog_entry(thread_t *thread)
 {
-    (void)thread;
     cm_set_thread_name("mes_shm_fbwd");
     LOG_RUN_INF("[mes_shm] fallback watchdog started");
 
-    for (;;) {
+    while (!thread->closed) {
         cm_sleep(MES_SHM_FALLBACK_WATCHDOG_INTERVAL_MS);
+        if (thread->closed) {
+            break; /* mes_uninit() stops the watchdog */
+        }
+        if (MES_GLOBAL_INST_MSG.mes_ctx.phase != SHUTDOWN_PHASE_NOT_BEGIN) {
+            break; /* shutting down, do not touch the instance any more */
+        }
         if (MES_GLOBAL_INST_MSG.profile.pipe_type == MES_TYPE_TCP) {
             break; /* already on TCP, mission complete */
         }
@@ -434,9 +441,16 @@ void mes_shm_start_fallback_watchdog(void)
         return;
     }
     g_mes_shm_fallback_watchdog_started = CM_TRUE;
-#ifndef WIN32
-    (void)pthread_detach(g_mes_shm_fallback_watchdog_thread.id);
-#endif
+}
+
+void mes_shm_stop_fallback_watchdog(void)
+{
+    if (!g_mes_shm_fallback_watchdog_started) {
+        return;
+    }
+    cm_close_thread(&g_mes_shm_fallback_watchdog_thread);
+    g_mes_shm_fallback_watchdog_started = CM_FALSE;
+    LOG_RUN_INF("[mes_shm] fallback watchdog stopped");
 }
 
 void mes_ub_fallback_recv_callback(const message_t *msg, void *ctx)
